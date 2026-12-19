@@ -61,6 +61,7 @@ jobs:
               f.write(txt)
           print("Updated project.yml:", os.environ["VERSION_NAME"], os.environ["BUILD_NUMBER"])
           EOF
+          plutil -replace UIRequiresFullScreen -bool YES AggroFilter/Info.plist
           xcodegen generate
 
       - name: Install Apple Distribution Certificate & Provisioning Profile
