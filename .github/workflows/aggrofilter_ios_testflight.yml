@@ -1,0 +1,131 @@
+name: AggroFilter iOS TestFlight Build & Upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Marketing Version (e.g. 1.0.5)"
+        required: false
+        default: "1.0.5"
+      build_number:
+        description: "Build Number (e.g. 6)"
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-upload-ios:
+    if: github.actor == 'Han-jinwook'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Select Latest Xcode (26+)
+        run: |
+          ls -d /Applications/Xcode*.app
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | grep -v -i beta | sort -V | tail -n 1)
+          if [ -z "$LATEST_XCODE" ]; then
+            LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          fi
+          echo "Selecting Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Checkout AggroFilter Repository
+        uses: actions/checkout@v4
+        with:
+          repository: Han-jinwook/AggroFilter
+          ref: main
+          path: aggrofilter
+          token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
+
+      - name: Install XcodeGen & Generate Xcode Project
+        working-directory: aggrofilter/mobile-ios
+        env:
+          VERSION_NAME: ${{ inputs.version_name || '1.0.5' }}
+          BUILD_NUMBER: ${{ inputs.build_number || '6' }}
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          python3 - << 'EOF'
+          import os, re
+          p = "project.yml"
+          with open(p, "r", encoding="utf-8") as f:
+              txt = f.read()
+          txt = re.sub(r'MARKETING_VERSION:\s*"[^"]+"', f'MARKETING_VERSION: "{os.environ["VERSION_NAME"]}"', txt, count=1)
+          txt = re.sub(r'CURRENT_PROJECT_VERSION:\s*"[^"]+"', f'CURRENT_PROJECT_VERSION: "{os.environ["BUILD_NUMBER"]}"', txt, count=1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(txt)
+          print("Updated project.yml:", os.environ["VERSION_NAME"], os.environ["BUILD_NUMBER"])
+          EOF
+          xcodegen generate
+
+      - name: Install Apple Distribution Certificate & Provisioning Profile
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.AGGRO_IOS_MOBILEPROVISION_BASE64 }}
+          KEYCHAIN_PASSWORD: "TempKeychainPassword2026!"
+        run: |
+          CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
+          PP_PATH=$RUNNER_TEMP/aggro_pp.mobileprovision
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o $CERTIFICATE_PATH
+          echo -n "$BUILD_PROVISION_PROFILE_BASE64" | base64 --decode -o $PP_PATH
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+
+          security import $CERTIFICATE_PATH -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security list-keychain -d user -s $KEYCHAIN_PATH $(security list-keychains -d user | sed s/\"//g)
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(/usr/bin/security cms -D -i $PP_PATH))
+          cp $PP_PATH "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "Installed AggroFilter Provisioning Profile UUID: $UUID"
+
+      - name: Archive & Export Signed IPA
+        working-directory: aggrofilter/mobile-ios
+        run: |
+          xcodebuild -project AggroFilter.xcodeproj \
+            -scheme AggroFilter \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath $RUNNER_TEMP/AggroFilter.xcarchive \
+            archive
+
+          xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/AggroFilter.xcarchive \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath $RUNNER_TEMP/export
+
+          ls -lh $RUNNER_TEMP/export
+
+      - name: Upload IPA to App Store Connect (TestFlight)
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$APPLE_API_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY_ID}.p8
+          IPA_FILE=$(ls $RUNNER_TEMP/export/*.ipa | head -n 1)
+          echo "Uploading $IPA_FILE to TestFlight..."
+          xcrun altool --upload-app \
+            --type ios \
+            -f "$IPA_FILE" \
+            --apiKey "$APPLE_API_KEY_ID" \
+            --apiIssuer "$APPLE_API_ISSUER_ID"
+
+      - name: Shred Temporary Signing Credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/build_certificate.p12" "$RUNNER_TEMP/aggro_pp.mobileprovision" ~/.appstoreconnect/private_keys || true
