@@ -69,6 +69,7 @@ jobs:
           BUILD_CERTIFICATE_BASE64: ${{ secrets.IOS_BUILD_CERTIFICATE_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
           BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.AGGRO_IOS_MOBILEPROVISION_BASE64 }}
+          SHARE_EXT_PROVISION_PROFILE_BASE64: ${{ secrets.AGGRO_IOS_SHARE_EXT_MOBILEPROVISION_BASE64 }}
           KEYCHAIN_PASSWORD: "TempKeychainPassword2026!"
         run: |
           CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
@@ -90,6 +91,13 @@ jobs:
           UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(/usr/bin/security cms -D -i $PP_PATH))
           cp $PP_PATH "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "Installed AggroFilter Provisioning Profile UUID: $UUID"
+          if [ -n "$SHARE_EXT_PROVISION_PROFILE_BASE64" ]; then
+            SHARE_PP_PATH=$RUNNER_TEMP/aggro_share_pp.mobileprovision
+            echo -n "$SHARE_EXT_PROVISION_PROFILE_BASE64" | base64 --decode -o $SHARE_PP_PATH
+            SHARE_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(/usr/bin/security cms -D -i $SHARE_PP_PATH))
+            cp $SHARE_PP_PATH "$HOME/Library/MobileDevice/Provisioning Profiles/$SHARE_UUID.mobileprovision"
+            echo "Installed AggroFilter ShareExtension Provisioning Profile UUID: $SHARE_UUID"
+          fi
 
       - name: Archive & Export Signed IPA
         working-directory: aggrofilter/mobile-ios
